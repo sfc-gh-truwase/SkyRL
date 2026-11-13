@@ -12,8 +12,11 @@ lazily dispatches here. All shared knobs (GPU counts, vLLM settings, colocation)
 are derived from existing SkyRL config fields by ``build_rl_config``.
 """
 
+import logging
 from dataclasses import dataclass
 from typing import Optional, Tuple
+
+logger = logging.getLogger(__name__)
 
 from arctic_platform.rl import ArcticRLClientConfig
 from omegaconf import OmegaConf
@@ -45,6 +48,20 @@ class ArcticRLTrainerConfig(BaseConfig):
     Distinct from ``trainer.placement.colocate_all`` which controls Ray placement
     groups.  ARL colocation is server-side GPU sharing — ``colocate_all`` must
     stay ``false`` when using the ARL backend.
+    """
+    balance_batch: bool = True
+    """Rank assignment on the Arctic server.
+
+    True balances whole prompt groups when ``use_zorro`` is on, and sample
+    lengths otherwise. False keeps arrival order.
+    """
+    pack: bool = True
+    """Pack rows on the Cortex training job when ``use_zorro`` is off.
+
+    False creates the job with ``training_config.pack=false`` and no ZoRRo
+    block, so the server runs the unpacked ``run_pipeline`` that on-prem runs
+    and the ``verl_grpo`` request reaches it unchanged. ZoRRo always runs
+    unpacked. Sent as ``ds_worker_config.pack``; on-prem ignores it.
     """
     use_zorro: bool = True
     """Enable ZoRRO (prompt deduplication) on the training server.
@@ -85,6 +102,14 @@ class ArcticRLTrainerConfig(BaseConfig):
     Server reads from ``ds_worker_config.enable_gradient_checkpointing``
     (``arctic_platform/rl/deepspeed_worker.py:202``); defaults to True so
     long sequences fit in colocated mode.
+    """
+    enable_activation_offload: bool = False
+    """Stream checkpointed activations to CPU.
+
+    When true, ``build_rl_config`` sets
+    ``ds_worker_config.ac_config.offload_config.enabled``. The Cortex client
+    copies that block onto ``training_config.ac_config``, which is what the
+    Qwen3 loader reads. Requires gradient checkpointing.
     """
     ulysses_sequence_parallel_size: int = 1
     """Ulysses sequence-parallel degree (DeepSpeed ``sequence_parallel_size``).
@@ -207,8 +232,9 @@ class ArcticRLTrainerConfig(BaseConfig):
     rollout vLLM engine; ``ARCTIC_INFERENCE_ENABLED=1`` is set on every
     sampling Ray worker. Matches verl's ``rollout.name=arctic`` converged
     path; typical 2-3x rollout speedup on long-context prompts. Requires
-    ``arctic-inference[vllm]`` to be installed (see
-    ``integrations/arctic_rl/README.md`` for the install command).
+    ``arctic-platform[inference]`` to be installed (ArcticInference is in-tree
+    in ``arctic-platform``; see ``integrations/arctic_rl/README.md`` for the
+    install command).
     """
     speculative_model: Optional[str] = None
     """HF id or local path of an Arctic draft-head checkpoint. When set
@@ -339,21 +365,18 @@ def build_rl_config(cfg: SkyRLTrainConfig) -> ArcticRLClientConfig:
     # (`verl/workers/remote_client/arctic_rl.py:_create_ds_config`). Each
     # fwd / fwd+bwd RPC ships one per-GPU mini-batch shard; the server then
     # splits it into `gradient_accumulation_steps` micro-batches inside
-    # DeepSpeed.
+    # DeepSpeed. The split size is the user's
+    # ``trainer.micro_train_batch_size_per_gpu``.
     #
-    # Default depends on ZoRRO:
-    #   * ZoRRO off: 1 sample / micro-batch (verl's long-seq GRPO default;
-    #     safe under ZeRO-3 + vLLM colocation).
-    #   * ZoRRO on:  n_samples_per_prompt — each micro-batch must contain
-    #     a full prompt-group (1 prompt + n_samples responses) so the
-    #     dedup + bin-pack in `arctic_platform/rl/zorro_train/seqlen_balancing.py
-    #     ::create_prompt_groups` can run. With micro-batch < n_samples,
-    #     only one rollout's worth of prompt is present; the server-side
-    #     `unpadded_tensor_1d_response_to_padded_tensor_2d_full` then
-    #     emits a tensor of the wrong shape and the run dies with a
-    #     `RuntimeError: shape mismatch: value tensor of shape [T_resp]
-    #     cannot be broadcast to indexing result of shape [B*R]`.
-    train_micro_batch_size_per_gpu = n_samples if arl.use_zorro else 1
+    # A ZoRRo micro-batch may be smaller than n_samples. The worker does not
+    # cut a prompt group to honor that size: each group stays in one model
+    # call, and accumulation steps past the group count repeat the last call
+    # with a zero loss. That repeat is the cost of a micro-batch below the group.
+    train_micro_batch_size_per_gpu = int(cfg.trainer.micro_train_batch_size_per_gpu)
+    assert train_micro_batch_size_per_gpu > 0, (
+        "trainer.micro_train_batch_size_per_gpu must be > 0, "
+        f"got {train_micro_batch_size_per_gpu}"
+    )
     # DeepSpeed `_batch_assertion` requires:
     #   train_batch_size == micro_batch * grad_accum * world_size
     # When ``sequence_parallel_size > 1`` DeepSpeed sets
@@ -375,6 +398,14 @@ def build_rl_config(cfg: SkyRLTrainConfig) -> ArcticRLClientConfig:
         f"n_samples_per_prompt={n_samples}, use_zorro={arl.use_zorro}"
     )
     grad_accum_steps = max(1, mini_per_dp // train_micro_batch_size_per_gpu)
+    logger.info(
+        "DeepSpeed micro-batch: train_micro_batch_size_per_gpu=%s "
+        "grad_accum_steps=%s sequences_per_gpu=%s use_zorro=%s",
+        train_micro_batch_size_per_gpu,
+        grad_accum_steps,
+        mini_per_dp,
+        arl.use_zorro,
+    )
     assert mini_batch_size == train_micro_batch_size_per_gpu * grad_accum_steps * dp_world, (
         f"DeepSpeed batch assertion would fail: train_batch_size={mini_batch_size} "
         f"!= micro={train_micro_batch_size_per_gpu} * grad_accum={grad_accum_steps} "
@@ -410,17 +441,17 @@ def build_rl_config(cfg: SkyRLTrainConfig) -> ArcticRLClientConfig:
     if arl.use_arctic_inference:
         # FCA is the headline Arctic Inference optimization; enable it
         # whenever the user opts into Arctic Inference. ``"{}"`` =
-        # arctic-inference defaults.
+        # ArcticInference defaults.
         vllm_cfg.setdefault("forest_cascade_attn_configs", "{}")
 
-        # Multi-replica FlashInfer workaround. arctic-inference's
+        # Multi-replica FlashInfer workaround. ArcticInference's
         # ``use_fca=True`` default also enables ``fuse_allreduce_rms``,
         # which collides with per-process FlashInfer IPC port allocation
         # when ``world_size > tp_size`` (multiple replicas per node).
         # Symptom: ``AssertionError: Flashinfer workspace must be
         # initialized when using flashinfer``. Auto-disable for the
         # multi-replica topology; single-replica keeps the fused path.
-        # Long-term fix belongs inside arctic-inference; this is the
+        # Long-term fix belongs inside ArcticInference; this is the
         # interim workaround so end users never have to know.
         if num_engines > 1:
             comp_cfg = vllm_cfg.setdefault("compilation_config", {})
@@ -478,16 +509,13 @@ def build_rl_config(cfg: SkyRLTrainConfig) -> ArcticRLClientConfig:
     }
 
     zero_cfg: dict = {"stage": int(arl.zero_stage)}
+    # Omit the keys when offload is off. ``{"device": "none"}`` is a
+    # truthy dict, and Arctic Platform's CPUAdam selector treats any
+    # truthy ``offload_optimizer`` as on.
     if arl.zero_stage >= 2 and arl.offload_optimizer:
         zero_cfg["offload_optimizer"] = {"device": "cpu", "pin_memory": True}
-    else:
-        # Explicit "none" mirrors verl xid2pl9f's
-        # arctic_rl.train.deepspeed.zero_optimization.offload_optimizer.device.
-        zero_cfg["offload_optimizer"] = {"device": "none"}
     if arl.zero_stage >= 3 and arl.offload_param:
         zero_cfg["offload_param"] = {"device": "cpu", "pin_memory": True}
-    else:
-        zero_cfg["offload_param"] = {"device": "none"}
     ds_config["zero_optimization"] = zero_cfg
 
     # torch_autocast: verl xid2pl9f leaves disabled, but expose the knob.
@@ -511,6 +539,8 @@ def build_rl_config(cfg: SkyRLTrainConfig) -> ArcticRLClientConfig:
         "enable_gradient_checkpointing": bool(arl.enable_gradient_checkpointing),
         "attn_implementation": str(arl.attn_implementation),
     }
+    if arl.enable_activation_offload:
+        ds_worker_config["ac_config"] = {"offload_config": {"enabled": True}}
     if arl.use_zorro:
         # ZoRRO budget: ``max_token_len`` must be >= max_prompt +
         # n_samples * max_response (see _ArcticDispatch._max_token_len_per_gpu
@@ -527,6 +557,8 @@ def build_rl_config(cfg: SkyRLTrainConfig) -> ArcticRLClientConfig:
             logits_compute_from_fp32_inputs=bool(arl.logits_compute_from_fp32_inputs),
             logits_compute_in_fp32=bool(arl.logits_compute_in_fp32),
         )
+    if not arl.pack:
+        ds_worker_config["pack"] = False
 
     # -- Top-level training_config (LR schedule, model meta, etc.) ----------
     # Mirrors ``training_config`` arg in verl's _initialize_client.

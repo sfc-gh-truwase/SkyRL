@@ -12,8 +12,11 @@ rewrite.
 """
 
 from skyrl_gym.envs.registration import register
+from skyrl_gym.envs.registration import registry
 
+# The recipe shim may already have registered these by entry-point string.
 for _id in ("bird", "bird_sql"):
-    register(id=_id, entry_point=f"{__name__}.bird:BirdEnv")
+    if _id not in registry:
+        register(id=_id, entry_point=f"{__name__}.bird:BirdEnv")
 
 __all__ = []

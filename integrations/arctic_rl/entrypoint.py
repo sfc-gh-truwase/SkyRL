@@ -147,11 +147,17 @@ def main() -> None:
     logger.info("Pre-initializing ArcticRL jobs (before ray.init)…")
     pre_client = create_arctic_rl_client(rl_config)
     reconnect_cfg = pre_client.reconnect_config()
-    # reconnect_cfg is a minimal schema (no policy flags); for ray comm the
-    # client also owns an in-process server actor state that the reconnecting
-    # worker needs (http: None). Policy flags read from `cfg` (see
-    # _ArcticDispatch.__init__).
-    server_state = pre_client.get_server_state() if rl_config.comm_protocol == "ray" else None
+    # reconnect_cfg is a minimal schema (no policy flags). The in-process Ray
+    # client owns a server actor the reconnecting worker needs; Cortex does not.
+    # Current ArcticRLClientConfig has no comm_protocol field, so a value passed
+    # at construction is dropped. Honor the field when it is still there, and
+    # otherwise ask the client (the Ray client returns its state, the Cortex
+    # shim returns None). Policy flags read from `cfg` (see _ArcticDispatch.__init__).
+    comm_protocol = getattr(rl_config, "comm_protocol", None)
+    if comm_protocol == "ray" or (comm_protocol is None and hasattr(pre_client, "get_server_state")):
+        server_state = pre_client.get_server_state()
+    else:
+        server_state = None
     logger.info(
         f"ArcticRL jobs ready — training={pre_client.training_job_id}, "
         f"sample={pre_client.sampling_job_id}, log_prob={pre_client.log_prob_job_id}"

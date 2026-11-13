@@ -26,6 +26,7 @@ Dependencies:
 """
 
 import asyncio
+import time
 from collections import defaultdict
 from typing import Any, Dict, List, Optional
 
@@ -33,6 +34,7 @@ import torch
 from loguru import logger
 from transformers import AutoTokenizer
 
+from arctic_platform.common.balance_metadata import stamp_client_balance
 from skyrl.backends.skyrl_train.training_batch import (
     TrainingInputBatch,
     TrainingOutputBatch,
@@ -209,6 +211,7 @@ class _ArcticDispatch:
         # to seq_len in `forward_backward`); flipping this only changes the
         # server-side compute path, not our outgoing payload shape.
         self._zorro_train_enable: bool = bool(getattr(arl, "use_zorro", False)) if arl is not None else False
+        self._balance_batch: bool = bool(getattr(arl, "balance_batch", True)) if arl is not None else True
 
         # Per-GPU token budget for tiled compute. SkyRL has no direct
         # equivalent of verl's `actor.ppo_max_token_len_per_gpu`; derive a
@@ -393,6 +396,25 @@ class _ArcticDispatch:
         pad = torch.zeros(*t.shape[:-1], pad_len, dtype=t.dtype, device=t.device)
         return torch.cat([pad, t], dim=-1)
 
+    @staticmethod
+    def _align_predict_next_log_probs(log_probs: torch.Tensor, seq_len: int) -> torch.Tensor:
+        """Move a stock forward's log-probs onto the token they score.
+
+        Column ``c`` is log P(token ``c+1``). ``verl_grpo`` reads
+        ``old_log_probs`` on the token, and shifts only the live log-probs.
+        The first response column has to read the last prompt column, so the
+        tensor must already span the full row.
+        """
+        if log_probs.shape[-1] != seq_len:
+            raise RuntimeError(
+                "verl_grpo old log-probs must span the full sequence so the first "
+                "response token can read the prompt column that predicts it; got "
+                f"width {log_probs.shape[-1]} for seq_len {seq_len}"
+            )
+        aligned = torch.zeros_like(log_probs)
+        aligned[..., 1:] = log_probs[..., :-1]
+        return aligned
+
     def _build_meta(
         self,
         *,
@@ -483,11 +505,9 @@ class _ArcticDispatch:
             # ZoRRO is opt-in via SkyRL's `arl.use_zorro`; we mirror it onto
             # the server's per-call meta so the dispatch and ds_worker_config
             # stay aligned. `zorro_train_max_rollouts == n_samples_per_prompt`
-            # is the verl-recommended value (best perf, no group-balancing
-            # needed).
+            # is the verl-recommended value. Rank assignment is ``balance_batch``.
             "zorro_train_enable": self._zorro_train_enable,
             "zorro_train_max_rollouts": n_samples,
-            "zorro_train_load_balancer": True,
             # Serialized loss config — see verl_grpo.VerlPolicyConfig.
             "actor_config": ac,
             "policy_loss_config": plc,
@@ -511,6 +531,12 @@ class _ArcticDispatch:
             batch_num_tokens=int(batch["response_mask"].sum().item()),
             global_batch_size=int(data["sequences"].shape[0]),
             calculate_entropy=True,
+        )
+        stamp_client_balance(
+            meta,
+            balance_batch=False,
+            zorro_train_enable=self._zorro_train_enable,
+            rollout_n=self.cfg.generator.n_samples_per_prompt,
         )
         payload = dict(
             batch={k: v for k, v in batch.items()},
@@ -560,10 +586,15 @@ class _ArcticDispatch:
         # = (entropy_coeff != 0)`) doesn't accidentally flip on/off.
         sub_meta.pop("actor_config", None)
         sub_meta.pop("policy_loss_config", None)
+        # Cortex zones register only `compute_logprobs` for forward-only calls and refuse
+        # entropy (AP _forward_processing). The old-logprob path never uses entropy, so
+        # request logprobs alone there. On-prem keeps `compute_entropy_and_logprobs`.
+        on_cortex = "cortex" in type(self.client).__module__.lower()
+        post = ["compute_logprobs"] if on_cortex else ["compute_entropy_and_logprobs"]
         payload = dict(
             batch=fwd_batch,
             meta=sub_meta,
-            processing={"post": ["compute_entropy_and_logprobs"], "loss_fn": None},
+            processing={"post": post, "loss_fn": None},
         )
         result = _run(self.client.fwd_no_grad(payload, reference_model=False))
         # Server returns the post-processor outputs under "batch", unpacked
@@ -617,9 +648,37 @@ class _ArcticDispatch:
             global_batch_size=global_batch_size,
             calculate_entropy=True,
         )
+        # Old log-probs come back in the original row order: the server restores
+        # after the balanced forward. This call stays in arrival order.
+        logprob_meta = dict(meta)
+        stamp_client_balance(
+            logprob_meta,
+            balance_batch=False,
+            zorro_train_enable=self._zorro_train_enable,
+            rollout_n=n_samples,
+        )
+        stamp_client_balance(
+            meta,
+            balance_batch=self._balance_batch,
+            zorro_train_enable=self._zorro_train_enable,
+            rollout_n=n_samples,
+            prompts=repacked["prompts"],
+            input_ids=repacked["input_ids"],
+            max_prompt_len=max_p,
+        )
 
         # 1) Old log-probs via fwd_no_grad (matches verl's two-call pattern).
-        old_log_probs_resp = self._compute_old_log_probs(repacked, meta)  # [B, R]
+        # This call always selects verl_grpo. Without ZoRRo the forward is
+        # predict-next, so move π_old onto the token before it is sent. ZoRRo
+        # already returns that frame. Any other loss reads the forward as-is.
+        loss_fn_name = "verl_grpo"
+        _fwd_t0 = time.perf_counter()
+        old_log_probs_resp = self._compute_old_log_probs(repacked, logprob_meta)
+        logger.info("timing/forward_only: {:.4f}", time.perf_counter() - _fwd_t0)
+        if loss_fn_name == "verl_grpo" and not self._zorro_train_enable:
+            old_log_probs_resp = self._align_predict_next_log_probs(
+                old_log_probs_resp, repacked["input_ids"].shape[-1]
+            )
 
         # 2) Left-pad response-only tensors to full seq_len. The verl_grpo
         #    loss + apply_temperature post-processor index by full-seq
@@ -643,11 +702,13 @@ class _ArcticDispatch:
             meta=meta,
             processing={
                 "post": ["apply_temperature", "compute_entropy_and_logprobs"],
-                "loss_fn": "verl_grpo",
+                "loss_fn": loss_fn_name,
             },
         )
 
+        _bwd_t0 = time.perf_counter()
         result = _run(self.client.fwd_bwd(payload))
+        logger.info("timing/update: {:.4f}", time.perf_counter() - _bwd_t0)
         result.pop("job_id", None)
         return result.get("metrics", result)
 
