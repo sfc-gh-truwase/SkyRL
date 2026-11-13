@@ -859,14 +859,15 @@ class SkyRLGymGenerator(GeneratorInterface):
             GeneratorOutput
         """
         envs = []
-        init_prompts = []
+        init_tasks = []
         for env_class, env_extra, prompt in zip(env_classes, env_extras, prompts):
             env_extra["max_turns"] = self.max_turns
             env_config = getattr(self.skyrl_gym_cfg, env_class, dict())
             env = skyrl_gym.make(env_class, env_config=env_config, extras=env_extra)
-            init_prompt, _ = await self._run_in_executor_if_available(env.init, prompt)
-            init_prompts.append(init_prompt)
             envs.append(env)
+            init_tasks.append(self._run_in_executor_if_available(env.init, prompt))
+        init_results = await asyncio.gather(*init_tasks)
+        init_prompts = [init_prompt for init_prompt, _ in init_results]
 
         # for consistency, use token-in-token-out
         prompt_token_ids = self.tokenizer.apply_chat_template(
@@ -909,9 +910,17 @@ class SkyRLGymGenerator(GeneratorInterface):
             [] if raw_rollout_sample_support is not None else None
         )
 
+        # Submit every environment step before awaiting any result.  In batched
+        # mode the inference engine has already completed all rollouts, so
+        # awaiting each step in this loop serializes reward scoring even when
+        # max_env_workers is configured.
+        env_step_outputs = await asyncio.gather(
+            *(self._run_in_executor_if_available(env.step, output) for output, env in zip(outputs, envs))
+        )
+
         for i, (output, response, env, env_class) in enumerate(zip(outputs, responses, envs, env_classes)):
-            # step on environment and compute reward
-            env_step_output: BaseTextEnvStepOutput = await self._run_in_executor_if_available(env.step, output)
+            # Preserve the inference-output order in the training batch.
+            env_step_output: BaseTextEnvStepOutput = env_step_outputs[i]
             reward = env_step_output["reward"]
             rewards.append(reward)
 
@@ -931,8 +940,8 @@ class SkyRLGymGenerator(GeneratorInterface):
 
             # Get environment-specific metrics
             env_metrics.append(env.get_metrics())
-            # Close the environment
-            await self._run_in_executor_if_available(env.close)
+
+        await asyncio.gather(*(self._run_in_executor_if_available(env.close) for env in envs))
 
         rollout_metrics = get_rollout_metrics(truncated_responses, rewards, env_metrics, env_classes, loss_masks)
 

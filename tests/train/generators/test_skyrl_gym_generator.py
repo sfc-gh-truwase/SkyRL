@@ -2,6 +2,7 @@
 uv run --extra dev --isolated pytest tests/train/generators/test_skyrl_gym_generator.py
 """
 
+import threading
 from typing import Any, Dict, List
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -880,6 +881,62 @@ async def test_generate_batched(mock_make, mock_tokenizer, mock_llm, mock_env, g
     assert generator_output["rewards"][0] == 1.0
     assert generator_output["stop_reasons"][0] == "stop"
     assert generator_output["loss_masks"][0] == [1] * len(MOCK_LLM_OUTPUT_IDS)
+
+
+@pytest.mark.asyncio
+@patch("skyrl_gym.make")
+async def test_generate_batched_scores_environments_concurrently(
+    mock_make, mock_tokenizer, mock_llm, generator_cfg, mock_env_cfg
+):
+    """Batched inference must not serialize independent environment scoring."""
+
+    class BlockingEnv:
+        def __init__(self, started: threading.Event, peer_started: threading.Event):
+            self.started = started
+            self.peer_started = peer_started
+            self.close_calls = 0
+
+        def init(self, prompt):
+            return prompt, {}
+
+        def step(self, output):
+            self.started.set()
+            assert self.peer_started.wait(timeout=1), "environment steps were run serially"
+            return BaseTextEnvStepOutput(observations=[], reward=1.0, done=True, metadata={})
+
+        def get_metrics(self):
+            return {}
+
+        def close(self):
+            self.close_calls += 1
+
+    first_started = threading.Event()
+    second_started = threading.Event()
+    first = BlockingEnv(first_started, second_started)
+    second = BlockingEnv(second_started, first_started)
+    mock_make.side_effect = [first, second]
+    mock_env_cfg.max_env_workers = 2
+
+    generator = SkyRLGymGenerator(
+        generator_cfg=generator_cfg,
+        skyrl_gym_cfg=mock_env_cfg,
+        inference_engine_client=mock_llm,
+        tokenizer=mock_tokenizer,
+    )
+    input_batch: GeneratorInput = {
+        "prompts": [
+            [{"role": "user", "content": "first"}],
+            [{"role": "user", "content": "second"}],
+        ],
+        "env_extras": [{}, {}],
+        "env_classes": ["gsm8k", "gsm8k"],
+    }
+
+    output = await generator.generate(input_batch)
+
+    assert output["rewards"] == [1.0, 1.0]
+    assert first.close_calls == 1
+    assert second.close_calls == 1
 
 
 @pytest.mark.asyncio
