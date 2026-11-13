@@ -768,6 +768,11 @@ class _ArcticDispatch:
     def get_node_ids(self) -> List[str]:
         return []
 
+    def get_timing_metrics(self) -> Dict[str, float]:
+        # RayPPOTrainer.train() merges this into the step metrics. The Arctic path
+        # has no separate weight-sync timer, so report nothing.
+        return {}
+
 
 # ---------------------------------------------------------------------------
 # Stub — satisfies self.policy_model usage in RayPPOTrainer / FullyAsync
