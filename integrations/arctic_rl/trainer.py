@@ -773,6 +773,12 @@ class _ArcticDispatch:
         # has no separate weight-sync timer, so report nothing.
         return {}
 
+    def finalize_pending_saves(self, model: str) -> None:
+        # Trainer teardown calls this to drain async checkpoint writes. Checkpoints
+        # are written by the Arctic server (save_checkpoint delegates to it), so no
+        # write is pending on this side.
+        pass
+
 
 # ---------------------------------------------------------------------------
 # Stub — satisfies self.policy_model usage in RayPPOTrainer / FullyAsync
