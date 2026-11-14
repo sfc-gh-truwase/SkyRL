@@ -631,5 +631,9 @@ def build_rl_config(cfg: SkyRLTrainConfig) -> ArcticRLClientConfig:
         full_determinism=bool(arl.determinism_full),
         seed=int(arl.determinism_seed),
         startup_timeout=arl.startup_timeout,
+        # The client's wait for RUNNING is job_ready_timeout (default 600s), and
+        # startup_timeout is not a field on ArcticRLClientConfig. Honor the larger of the two
+        # so a longer SkyRL startup_timeout actually extends placement.
+        job_ready_timeout=max(600.0, float(arl.startup_timeout)),
         server_logs=arl.server_logs,
     )
