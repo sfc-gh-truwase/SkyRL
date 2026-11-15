@@ -31,10 +31,10 @@ from collections import defaultdict
 from typing import Any, Dict, List, Optional
 
 import torch
+from arctic_platform.common.balance_metadata import stamp_client_balance
 from loguru import logger
 from transformers import AutoTokenizer
 
-from arctic_platform.common.balance_metadata import stamp_client_balance
 from skyrl.backends.skyrl_train.training_batch import (
     TrainingInputBatch,
     TrainingOutputBatch,
@@ -676,9 +676,7 @@ class _ArcticDispatch:
         old_log_probs_resp = self._compute_old_log_probs(repacked, logprob_meta)
         logger.info("timing/forward_only: {:.4f}", time.perf_counter() - _fwd_t0)
         if loss_fn_name == "verl_grpo" and not self._zorro_train_enable:
-            old_log_probs_resp = self._align_predict_next_log_probs(
-                old_log_probs_resp, repacked["input_ids"].shape[-1]
-            )
+            old_log_probs_resp = self._align_predict_next_log_probs(old_log_probs_resp, repacked["input_ids"].shape[-1])
 
         # 2) Left-pad response-only tensors to full seq_len. The verl_grpo
         #    loss + apply_temperature post-processor index by full-seq

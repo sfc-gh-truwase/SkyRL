@@ -11,8 +11,7 @@ Registering both names keeps either source-of-truth working without a parquet
 rewrite.
 """
 
-from skyrl_gym.envs.registration import register
-from skyrl_gym.envs.registration import registry
+from skyrl_gym.envs.registration import register, registry
 
 # The recipe shim may already have registered these by entry-point string.
 for _id in ("bird", "bird_sql"):

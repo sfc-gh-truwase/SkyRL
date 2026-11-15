@@ -16,13 +16,13 @@ import logging
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
-logger = logging.getLogger(__name__)
-
 from arctic_platform.rl import ArcticRLClientConfig
 from omegaconf import OmegaConf
 
 from skyrl.train.config import SkyRLTrainConfig
 from skyrl.train.config.config import BaseConfig, TrainerConfig, make_config
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Arctic RL backend configuration
@@ -373,10 +373,9 @@ def build_rl_config(cfg: SkyRLTrainConfig) -> ArcticRLClientConfig:
     # call, and accumulation steps past the group count repeat the last call
     # with a zero loss. That repeat is the cost of a micro-batch below the group.
     train_micro_batch_size_per_gpu = int(cfg.trainer.micro_train_batch_size_per_gpu)
-    assert train_micro_batch_size_per_gpu > 0, (
-        "trainer.micro_train_batch_size_per_gpu must be > 0, "
-        f"got {train_micro_batch_size_per_gpu}"
-    )
+    assert (
+        train_micro_batch_size_per_gpu > 0
+    ), f"trainer.micro_train_batch_size_per_gpu must be > 0, got {train_micro_batch_size_per_gpu}"
     # DeepSpeed `_batch_assertion` requires:
     #   train_batch_size == micro_batch * grad_accum * world_size
     # When ``sequence_parallel_size > 1`` DeepSpeed sets
