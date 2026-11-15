@@ -283,6 +283,22 @@ class SkyRLGymGenerator(GeneratorInterface):
         else:
             return func(*args, **kwargs)
 
+    async def _gather_env_calls_or_close(self, envs, calls):
+        """Await every env call; if any failed, close all ``envs`` and re-raise the first error.
+
+        Waiting for every call before closing keeps ``env.close`` from racing an in-flight
+        ``env.init``/``env.step`` on the executor.
+        """
+        results = await asyncio.gather(*calls, return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                await asyncio.gather(
+                    *(self._run_in_executor_if_available(env.close) for env in envs),
+                    return_exceptions=True,
+                )
+                raise result
+        return results
+
     # ------------------------------------------------------------------
     # Subclass hooks. Default implementations are no-ops so generic envs
     # see the upstream behavior; subclasses (e.g. RLMGymGenerator) override.
@@ -866,7 +882,7 @@ class SkyRLGymGenerator(GeneratorInterface):
             env = skyrl_gym.make(env_class, env_config=env_config, extras=env_extra)
             envs.append(env)
             init_tasks.append(self._run_in_executor_if_available(env.init, prompt))
-        init_results = await asyncio.gather(*init_tasks)
+        init_results = await self._gather_env_calls_or_close(envs, init_tasks)
         init_prompts = [init_prompt for init_prompt, _ in init_results]
 
         # for consistency, use token-in-token-out
@@ -914,8 +930,9 @@ class SkyRLGymGenerator(GeneratorInterface):
         # mode the inference engine has already completed all rollouts, so
         # awaiting each step in this loop serializes reward scoring even when
         # max_env_workers is configured.
-        env_step_outputs = await asyncio.gather(
-            *(self._run_in_executor_if_available(env.step, output) for output, env in zip(outputs, envs))
+        env_step_outputs = await self._gather_env_calls_or_close(
+            envs,
+            [self._run_in_executor_if_available(env.step, output) for output, env in zip(outputs, envs)],
         )
 
         for i, (output, response, env, env_class) in enumerate(zip(outputs, responses, envs, env_classes)):

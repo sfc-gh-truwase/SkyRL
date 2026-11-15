@@ -3,6 +3,7 @@ uv run --extra dev --isolated pytest tests/train/generators/test_skyrl_gym_gener
 """
 
 import threading
+import time
 from typing import Any, Dict, List
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -891,9 +892,10 @@ async def test_generate_batched_scores_environments_concurrently(
     """Batched inference must not serialize independent environment scoring."""
 
     class BlockingEnv:
-        def __init__(self, started: threading.Event, peer_started: threading.Event):
+        def __init__(self, started: threading.Event, peer_started: threading.Event, reward: float):
             self.started = started
             self.peer_started = peer_started
+            self.reward = reward
             self.close_calls = 0
 
         def init(self, prompt):
@@ -902,7 +904,7 @@ async def test_generate_batched_scores_environments_concurrently(
         def step(self, output):
             self.started.set()
             assert self.peer_started.wait(timeout=1), "environment steps were run serially"
-            return BaseTextEnvStepOutput(observations=[], reward=1.0, done=True, metadata={})
+            return BaseTextEnvStepOutput(observations=[], reward=self.reward, done=True, metadata={})
 
         def get_metrics(self):
             return {}
@@ -912,8 +914,8 @@ async def test_generate_batched_scores_environments_concurrently(
 
     first_started = threading.Event()
     second_started = threading.Event()
-    first = BlockingEnv(first_started, second_started)
-    second = BlockingEnv(second_started, first_started)
+    first = BlockingEnv(first_started, second_started, reward=1.0)
+    second = BlockingEnv(second_started, first_started, reward=0.0)
     mock_make.side_effect = [first, second]
     mock_env_cfg.max_env_workers = 2
 
@@ -934,9 +936,68 @@ async def test_generate_batched_scores_environments_concurrently(
 
     output = await generator.generate(input_batch)
 
-    assert output["rewards"] == [1.0, 1.0]
+    assert output["rewards"] == [1.0, 0.0]
     assert first.close_calls == 1
     assert second.close_calls == 1
+
+
+@pytest.mark.asyncio
+@patch("skyrl_gym.make")
+async def test_generate_batched_step_failure_closes_all_environments(
+    mock_make, mock_tokenizer, mock_llm, generator_cfg, mock_env_cfg
+):
+    """A failing env.step must not leave peer steps running or environments unclosed."""
+
+    class Env:
+        def __init__(self, fail: bool):
+            self.fail = fail
+            self.step_finished = threading.Event()
+            self.closed_after_step = None
+            self.close_calls = 0
+
+        def init(self, prompt):
+            return prompt, {}
+
+        def step(self, output):
+            if self.fail:
+                raise RuntimeError("scoring failed")
+            time.sleep(0.2)
+            self.step_finished.set()
+            return BaseTextEnvStepOutput(observations=[], reward=1.0, done=True, metadata={})
+
+        def get_metrics(self):
+            return {}
+
+        def close(self):
+            self.close_calls += 1
+            self.closed_after_step = self.fail or self.step_finished.is_set()
+
+    failing = Env(fail=True)
+    slow = Env(fail=False)
+    mock_make.side_effect = [failing, slow]
+    mock_env_cfg.max_env_workers = 2
+
+    generator = SkyRLGymGenerator(
+        generator_cfg=generator_cfg,
+        skyrl_gym_cfg=mock_env_cfg,
+        inference_engine_client=mock_llm,
+        tokenizer=mock_tokenizer,
+    )
+    input_batch: GeneratorInput = {
+        "prompts": [
+            [{"role": "user", "content": "fails"}],
+            [{"role": "user", "content": "slow"}],
+        ],
+        "env_extras": [{}, {}],
+        "env_classes": ["gsm8k", "gsm8k"],
+    }
+
+    with pytest.raises(RuntimeError, match="scoring failed"):
+        await generator.generate(input_batch)
+
+    assert failing.close_calls == 1
+    assert slow.close_calls == 1
+    assert slow.closed_after_step is True
 
 
 @pytest.mark.asyncio
