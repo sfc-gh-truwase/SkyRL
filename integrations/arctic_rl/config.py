@@ -71,6 +71,23 @@ class ArcticRLTrainerConfig(BaseConfig):
     (``trainer.arctic_rl.use_zorro=false``) if you need vanilla GRPO for a
     baseline comparison.
     """
+    prefix_sharing: bool = False
+    """Run ``use_zorro``'s prompt dedup as prefix sharing instead of the ZoRRo patcher.
+
+    Sends ``ds_worker_config.prefix_sharing``: the server keeps each prompt
+    group on one rank and in one model call, and runs its prompt once for the
+    group's samples in that call. The server refuses it without a flash
+    ``attn_implementation`` or on a model it has not verified. Requires
+    ``use_zorro``.
+    """
+    max_tokens_per_mb: Optional[int] = None
+    """Token budget of one model call on the training server.
+
+    Sent as ``training_config.mb_spec.max_tokens_per_mb``, which the server
+    uses in place of the per-request ``max_token_len_per_gpu`` (prompt +
+    n_samples * response with ``use_zorro``, one whole prompt group; prompt +
+    response without). ``None`` keeps the per-request budget.
+    """
     zero_stage: int = 0
     """DeepSpeed ZeRO stage (0, 2, or 3)."""
     log_prob_gpus: int = 0
@@ -333,6 +350,10 @@ def build_rl_config(cfg: SkyRLTrainConfig) -> ArcticRLClientConfig:
             "with defaults, or set individual fields like "
             "'trainer.arctic_rl.zero_stage=2'."
         )
+    if arl.prefix_sharing and not arl.use_zorro:
+        raise ValueError("trainer.arctic_rl.prefix_sharing runs use_zorro's prompt dedup; it requires use_zorro=true")
+    if arl.max_tokens_per_mb is not None and int(arl.max_tokens_per_mb) <= 0:
+        raise ValueError(f"trainer.arctic_rl.max_tokens_per_mb must be positive, got {arl.max_tokens_per_mb}")
 
     # -- Derived from existing SkyRL configs ---------------------------------
     training_gpus = cfg.trainer.placement.policy_num_gpus_per_node * cfg.trainer.placement.policy_num_nodes
@@ -540,7 +561,10 @@ def build_rl_config(cfg: SkyRLTrainConfig) -> ArcticRLClientConfig:
     }
     if arl.enable_activation_offload:
         ds_worker_config["ac_config"] = {"offload_config": {"enabled": True}}
-    if arl.use_zorro:
+    if arl.prefix_sharing:
+        # The per-call logits settings travel in request meta (see _ArcticDispatch._build_meta).
+        ds_worker_config["prefix_sharing"] = True
+    elif arl.use_zorro:
         # ZoRRO budget: ``max_token_len`` must be >= max_prompt +
         # n_samples * max_response (see _ArcticDispatch._max_token_len_per_gpu
         # for the full reasoning).
@@ -595,6 +619,8 @@ def build_rl_config(cfg: SkyRLTrainConfig) -> ArcticRLClientConfig:
         "model_config": None,
         "attn_implementation": str(arl.attn_implementation),
     }
+    if arl.max_tokens_per_mb is not None:
+        training_config["mb_spec"] = {"max_tokens_per_mb": int(arl.max_tokens_per_mb)}
 
     return ArcticRLClientConfig(
         model_name=cfg.trainer.policy.model.path,

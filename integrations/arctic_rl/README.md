@@ -89,6 +89,8 @@ Add `trainer.arctic_rl.speculative_model=<hf-id-or-path>` to enable Arctic specu
 | --- | --- | --- |
 | `use_arctic_inference` | `true` | Forest Cascade Attention in the rollout; auto-injects the multi-replica `fuse_allreduce_rms` workaround when `num_engines > 1`. |
 | `use_zorro` | `true` | ZoRRo split-attention + prompt dedup on the trainer side. |
+| `prefix_sharing` | `false` | Run `use_zorro`'s prompt dedup as prefix sharing (`ds_worker_config.prefix_sharing`) instead of the ZoRRo patcher: each prompt group runs its prompt once per model call. Requires `use_zorro` and flash attention. |
+| `max_tokens_per_mb` | `None` | Token budget per model call on the training server (`training_config.mb_spec`). Default: the request's `max_token_len_per_gpu`, one prompt group with `use_zorro`. |
 | `logits_optimization` | `"memory"` | Chunked logits compute on the server (ZoRRo only). |
 | `use_liger` | `true` | Liger fused MLP/RMSNorm kernels. |
 | `speculative_model` | `None` | HF id or local path of an Arctic draft head. Enables Arctic speculative decoding when set. |

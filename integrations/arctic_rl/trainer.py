@@ -210,8 +210,26 @@ class _ArcticDispatch:
         # ZoRRO-compatible regardless (response-only tensors are left-padded
         # to seq_len in `forward_backward`); flipping this only changes the
         # server-side compute path, not our outgoing payload shape.
-        self._zorro_train_enable: bool = bool(getattr(arl, "use_zorro", False)) if arl is not None else False
+        #
+        # With `arl.prefix_sharing` the same prompt dedup runs as prefix sharing
+        # (`ds_worker_config.prefix_sharing`, see `build_rl_config`) instead:
+        # requests take the server's packed path with `meta.zorro_train_enable`
+        # off, which a prefix-sharing job requires; the server derives prompt
+        # groups from identical prompt rows.
+        use_zorro = bool(getattr(arl, "use_zorro", False)) if arl is not None else False
+        self._prefix_sharing: bool = use_zorro and bool(getattr(arl, "prefix_sharing", False))
+        self._zorro_train_enable: bool = use_zorro and not self._prefix_sharing
         self._balance_batch: bool = bool(getattr(arl, "balance_batch", True)) if arl is not None else True
+        # The packed path has no tiled logits ("memory" is the ZoRRo patcher's). "compute" materializes the
+        # logits once and chunks the logprob math, which keeps a whole prompt group per call in memory.
+        wants_tiled = getattr(arl, "logits_optimization", None) == "memory"
+        self._logits_optimization: str = "compute" if self._prefix_sharing and wants_tiled else "none"
+        self._logits_peak_mem_gib: float = (
+            float(getattr(arl, "logits_optimization_peak_mem_size_in_gib", 4)) if self._prefix_sharing else 4
+        )
+        self._logits_compute_in_fp32: bool = self._prefix_sharing and bool(
+            getattr(arl, "logits_compute_in_fp32", False)
+        )
 
         # Per-GPU token budget for tiled compute. SkyRL has no direct
         # equivalent of verl's `actor.ppo_max_token_len_per_gpu`; derive a
@@ -229,10 +247,13 @@ class _ArcticDispatch:
         #   ``max_group_length_threshold == n_samples`` (the default),
         #   undersizing this budget produces ``ValueError: max_token_len=X
         #   is smaller than Y`` on the first ``fwd_no_grad`` of step 1.
+        #
+        # With prefix sharing the same group budget is one model call's cap on the server, so each call holds a
+        # whole prompt group and runs its prompt once (``trainer.arctic_rl.max_tokens_per_mb`` overrides it).
         n_samples = cfg.generator.n_samples_per_prompt
         max_prompt = cfg.trainer.max_prompt_length
         max_resp = cfg.generator.sampling_params.max_generate_length
-        if self._zorro_train_enable:
+        if self._zorro_train_enable or self._prefix_sharing:
             self._max_token_len_per_gpu: int = int(max_prompt + n_samples * max_resp)
         else:
             self._max_token_len_per_gpu: int = int(max_prompt + max_resp)
@@ -252,6 +273,12 @@ class _ArcticDispatch:
                 "server-side compute path differs. Bridge derived "
                 f"max_token_len_per_gpu={self._max_token_len_per_gpu} "
                 f"(= {max_prompt} + {n_samples} * {max_resp})."
+            )
+        if self._prefix_sharing:
+            logger.info(
+                "Arctic RL ZoRRo runs as prefix sharing: max_token_len_per_gpu="
+                f"{self._max_token_len_per_gpu} (= {max_prompt} + {n_samples} * {max_resp}), "
+                f"logits_optimization={self._logits_optimization}"
             )
 
     # ------------------------------------------------------------------ #
@@ -493,10 +520,15 @@ class _ArcticDispatch:
             # position_ids in the batch caused position_id-vs-attention_mask
             # divergence on certain batch compositions. Hardcoding False
             # restores the matched shapes.
+            #
+            # Prefix sharing is the exception for the logits settings: its
+            # calls hold a whole prompt group, and the packed path takes them
+            # only per call (see ``__init__``). Without it they stay
+            # "none" / 4 / False.
             "drop_position_ids": False,
-            "logits_optimization": "none",
-            "logits_optimization_peak_mem_size_in_gib": 4,
-            "logits_compute_in_fp32": False,
+            "logits_optimization": self._logits_optimization,
+            "logits_optimization_peak_mem_size_in_gib": self._logits_peak_mem_gib,
+            "logits_compute_in_fp32": self._logits_compute_in_fp32,
             # verl_grpo global-normalization knobs.
             "dp_size": self._dp_size,
             "batch_num_tokens": int(batch_num_tokens),
@@ -668,9 +700,10 @@ class _ArcticDispatch:
         )
 
         # 1) Old log-probs via fwd_no_grad (matches verl's two-call pattern).
-        # This call always selects verl_grpo. Without ZoRRo the forward is
-        # predict-next, so move π_old onto the token before it is sent. ZoRRo
-        # already returns that frame. Any other loss reads the forward as-is.
+        # This call always selects verl_grpo. Without the ZoRRo patcher
+        # (including prefix sharing) the forward is predict-next, so move π_old
+        # onto the token before it is sent. The patcher already returns that
+        # frame. Any other loss reads the forward as-is.
         loss_fn_name = "verl_grpo"
         _fwd_t0 = time.perf_counter()
         old_log_probs_resp = self._compute_old_log_probs(repacked, logprob_meta)
