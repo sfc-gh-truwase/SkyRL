@@ -88,10 +88,9 @@ Add `trainer.arctic_rl.speculative_model=<hf-id-or-path>` to enable Arctic specu
 | Knob | Default | Effect |
 | --- | --- | --- |
 | `use_arctic_inference` | `true` | Forest Cascade Attention in the rollout; auto-injects the multi-replica `fuse_allreduce_rms` workaround when `num_engines > 1`. |
-| `use_zorro` | `true` | ZoRRo split-attention + prompt dedup on the trainer side. |
-| `prefix_sharing` | `false` | Run `use_zorro`'s prompt dedup as prefix sharing (`ds_worker_config.prefix_sharing`) instead of the ZoRRo patcher: each prompt group runs its prompt once per model call. Requires `use_zorro` and flash attention. |
-| `max_tokens_per_mb` | `None` | Token budget per model call on the server's packed path (`training_config.mb_spec`): `use_zorro=false` or `prefix_sharing`. Default: the request's `max_token_len_per_gpu`, one prompt group with `prefix_sharing`. Refused on the ZoRRo patcher path, which does not plan calls. |
-| `logits_optimization` | `"memory"` | Chunked logits compute on the server (ZoRRo patcher). With `prefix_sharing` it is sent per request, `memory` as `compute`. |
+| `use_zorro` | `true` | Prompt dedup on the trainer side, run as server prefix sharing (`ds_worker_config.prefix_sharing`): each prompt group runs its prompt once per model call. Needs flash attention. |
+| `max_tokens_per_mb` | `None` | Token budget per model call on the server (`training_config.mb_spec`). Default: the request's `max_token_len_per_gpu`, one prompt group with `use_zorro`. |
+| `logits_optimization` | `"compute"` | Logprob strategy over the logits, sent per request with `use_zorro`: `compute` chunks the follow-up math, `none`/null runs one fused call. `memory` is refused. |
 | `use_liger` | `true` | Liger fused MLP/RMSNorm kernels. |
 | `speculative_model` | `None` | HF id or local path of an Arctic draft head. Enables Arctic speculative decoding when set. |
 | `num_speculative_tokens` | `3` | Draft tokens per target-model step. Only used when `speculative_model` is set. |

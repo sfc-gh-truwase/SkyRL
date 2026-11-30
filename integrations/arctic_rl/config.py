@@ -56,33 +56,27 @@ class ArcticRLTrainerConfig(BaseConfig):
     lengths otherwise. False keeps arrival order.
     """
     use_zorro: bool = True
-    """Enable ZoRRO (prompt deduplication) on the training server.
+    """Enable prompt deduplication on the training server, as prefix sharing.
 
-    Defaults to ``True`` — ZoRRo is the trainer-side speedup that motivates
-    using the Arctic RL integration in the first place. Disable explicitly
-    (``trainer.arctic_rl.use_zorro=false``) if you need vanilla GRPO for a
-    baseline comparison.
-    """
-    prefix_sharing: bool = False
-    """Run ``use_zorro``'s prompt dedup as prefix sharing instead of the ZoRRo patcher.
+    Sends ``ds_worker_config.prefix_sharing`` (not the ZoRRo patcher): the
+    server keeps each prompt group on one rank and, where it fits the token
+    budget, in one model call, and runs its prompt once for the group's
+    samples in that call. A group over the budget is split across calls,
+    each running the prompt once. The server refuses it without a flash
+    ``attn_implementation`` or on a model it has not verified.
 
-    Sends ``ds_worker_config.prefix_sharing``: the server keeps each prompt
-    group on one rank and, where it fits the token budget, in one model call,
-    and runs its prompt once for the group's samples in that call. A group
-    over the budget is split across calls, each running the prompt once. The
-    server refuses it without a flash
-    ``attn_implementation`` or on a model it has not verified. Requires
-    ``use_zorro``.
+    Defaults to ``True`` — prompt dedup is the trainer-side speedup that
+    motivates using the Arctic RL integration in the first place. Disable
+    explicitly (``trainer.arctic_rl.use_zorro=false``) if you need vanilla
+    GRPO for a baseline comparison.
     """
     max_tokens_per_mb: Optional[int] = None
     """Token budget of one model call on the training server.
 
     Sent as ``training_config.mb_spec.max_tokens_per_mb``, which the server's
-    packed path (``use_zorro`` off, or ``prefix_sharing``) uses in place of
-    the per-request ``max_token_len_per_gpu`` (prompt + n_samples * response
-    with ``prefix_sharing``, one whole prompt group; prompt + response
-    without). ``None`` keeps the per-request budget. The ZoRRo patcher path
-    does not plan calls, so it refuses this setting.
+    packed path uses in place of the per-request ``max_token_len_per_gpu``
+    (prompt + n_samples * response with ``use_zorro``, one whole prompt
+    group; prompt + response without). ``None`` keeps the per-request budget.
     """
     zero_stage: int = 0
     """DeepSpeed ZeRO stage (0, 2, or 3)."""
@@ -133,13 +127,12 @@ class ArcticRLTrainerConfig(BaseConfig):
     """
 
     # -- Logits / loss memory knobs (verl: arctic_rl.train.logits.*) --------
-    logits_optimization: Optional[str] = "memory"
-    """``"memory"`` enables chunked logits compute on the server (ZoRRO
-    patcher); ``None`` = full materialization. With ``prefix_sharing`` it is
-    sent per request, with ``"memory"`` sent as ``"compute"`` (the packed
-    path's chunked follow-up over full logits). Defaults to ``"memory"`` to
-    match the ``use_zorro=True`` default — without it, ZoRRo materializes
-    the full B*R logits tensor and OOMs on long-context recipes. Maps to
+    logits_optimization: Optional[str] = "compute"
+    """Logprob/entropy strategy over the logits, sent per request with
+    ``use_zorro``. ``"compute"`` materializes the logits once and chunks the
+    follow-up math; ``None`` / ``"none"`` = one fused call (about 2x peak
+    logits memory). ``"memory"`` (tiled LM head) was the ZoRRo patcher's
+    and is refused. Without ``use_zorro`` requests send ``"none"``. Maps to
     ``ppo_trainer.yaml: arctic_rl.train.logits.optimization``.
     """
     logits_optimization_peak_mem_size_in_gib: float = 4.0
@@ -149,13 +142,12 @@ class ArcticRLTrainerConfig(BaseConfig):
     more compute overhead.
     """
     logits_compute_from_fp32_inputs: bool = False
-    """Cast hidden states to fp32 before the LM head (ZoRRO logits path).
-    Maps to ``arctic_rl.train.logits.compute_from_fp32_inputs``.
+    """Cast hidden states to fp32 before the LM head. ZoRRo patcher only, so
+    ``True`` is refused. Maps to ``arctic_rl.train.logits.compute_from_fp32_inputs``.
     """
     logits_compute_in_fp32: bool = False
-    """Run the LM-head matmul itself in fp32 (ZoRRO logits path; sent per
-    request with ``prefix_sharing``). Maps to
-    ``arctic_rl.train.logits.compute_in_fp32``.
+    """Upcast the logits to fp32 before the logprob math (sent per request
+    with ``use_zorro``). Maps to ``arctic_rl.train.logits.compute_in_fp32``.
     """
 
     # -- Determinism (verl: arctic_rl.train.determinism.*) -----------------
@@ -349,15 +341,15 @@ def build_rl_config(cfg: SkyRLTrainConfig) -> ArcticRLClientConfig:
             "with defaults, or set individual fields like "
             "'trainer.arctic_rl.zero_stage=2'."
         )
-    if arl.prefix_sharing and not arl.use_zorro:
-        raise ValueError("trainer.arctic_rl.prefix_sharing runs use_zorro's prompt dedup; it requires use_zorro=true")
+    if arl.logits_optimization not in (None, "none", "compute"):
+        raise ValueError(
+            f"trainer.arctic_rl.logits_optimization must be 'compute', 'none' or null, got {arl.logits_optimization!r}; "
+            "'memory' was the ZoRRo patcher's, and use_zorro runs as server prefix sharing"
+        )
+    if arl.logits_compute_from_fp32_inputs:
+        raise ValueError("trainer.arctic_rl.logits_compute_from_fp32_inputs is a ZoRRo patcher setting; it is refused")
     if arl.max_tokens_per_mb is not None and int(arl.max_tokens_per_mb) <= 0:
         raise ValueError(f"trainer.arctic_rl.max_tokens_per_mb must be positive, got {arl.max_tokens_per_mb}")
-    if arl.max_tokens_per_mb is not None and arl.use_zorro and not arl.prefix_sharing:
-        raise ValueError(
-            "trainer.arctic_rl.max_tokens_per_mb has no effect on the ZoRRo patcher path; "
-            "set prefix_sharing=true or use_zorro=false to use it"
-        )
 
     # -- Derived from existing SkyRL configs ---------------------------------
     training_gpus = cfg.trainer.placement.policy_num_gpus_per_node * cfg.trainer.placement.policy_num_nodes
@@ -565,25 +557,9 @@ def build_rl_config(cfg: SkyRLTrainConfig) -> ArcticRLClientConfig:
     }
     if arl.enable_activation_offload:
         ds_worker_config["ac_config"] = {"offload_config": {"enabled": True}}
-    if arl.prefix_sharing:
+    if arl.use_zorro:
         # The per-call logits settings travel in request meta (see _ArcticDispatch._build_meta).
         ds_worker_config["prefix_sharing"] = True
-    elif arl.use_zorro:
-        # ZoRRO budget: ``max_token_len`` must be >= max_prompt +
-        # n_samples * max_response (see _ArcticDispatch._max_token_len_per_gpu
-        # for the full reasoning).
-        ds_worker_config.update(
-            zorro_train_enable=True,
-            response_len=max_resp,
-            max_token_len=int(max_prompt + n_samples * max_resp),
-            rollout_n=int(n_samples),
-            temperature=float(getattr(cfg.generator.sampling_params, "temperature", 1.0) or 1.0),
-            use_unpad=True,
-            logits_optimization=arl.logits_optimization,
-            logits_optimization_peak_mem_size_in_gib=float(arl.logits_optimization_peak_mem_size_in_gib),
-            logits_compute_from_fp32_inputs=bool(arl.logits_compute_from_fp32_inputs),
-            logits_compute_in_fp32=bool(arl.logits_compute_in_fp32),
-        )
 
     # -- Top-level training_config (LR schedule, model meta, etc.) ----------
     # Mirrors ``training_config`` arg in verl's _initialize_client.
