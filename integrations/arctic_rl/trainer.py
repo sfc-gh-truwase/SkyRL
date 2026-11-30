@@ -504,7 +504,8 @@ class _ArcticDispatch:
             # bridge sent (hardcoded "none" / False / 4 / False) -- empirically
             # validated through 7 converged steps of run gqpa0syk.
             #
-            # IMPORTANT: do NOT source these from arl.* config. Pushing
+            # IMPORTANT: without prefix sharing, do NOT source these from arl.*
+            # config (prefix sharing is the exception below). Pushing
             # ``logits_optimization="memory"`` here triggered a server-side
             # ZoRRO unpack mismatch at step 5 of run 1ikq295l ("value tensor
             # of shape [8026] cannot be broadcast to indexing result of
@@ -521,10 +522,9 @@ class _ArcticDispatch:
             # divergence on certain batch compositions. Hardcoding False
             # restores the matched shapes.
             #
-            # Prefix sharing is the exception for the logits settings: its
-            # calls hold a whole prompt group, and the packed path takes them
-            # only per call (see ``__init__``). Without it they stay
-            # "none" / 4 / False.
+            # Prefix sharing is the exception for the logits settings: it runs
+            # the packed path, which takes them only per call (see
+            # ``__init__``). Without it they stay "none" / 4 / False.
             "drop_position_ids": False,
             "logits_optimization": self._logits_optimization,
             "logits_optimization_peak_mem_size_in_gib": self._logits_peak_mem_gib,
@@ -536,8 +536,9 @@ class _ArcticDispatch:
             "rollout_is_weights": None,
             # ZoRRO is opt-in via SkyRL's `arl.use_zorro`; we mirror it onto
             # the server's per-call meta so the dispatch and ds_worker_config
-            # stay aligned. `zorro_train_max_rollouts == n_samples_per_prompt`
-            # is the verl-recommended value. Rank assignment is ``balance_batch``.
+            # stay aligned (the patcher path; False under prefix_sharing).
+            # `zorro_train_max_rollouts == n_samples_per_prompt` is the
+            # verl-recommended value. Rank assignment is ``balance_batch``.
             "zorro_train_enable": self._zorro_train_enable,
             "zorro_train_max_rollouts": n_samples,
             # Serialized loss config — see verl_grpo.VerlPolicyConfig.
