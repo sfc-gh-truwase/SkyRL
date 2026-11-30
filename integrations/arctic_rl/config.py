@@ -55,16 +55,6 @@ class ArcticRLTrainerConfig(BaseConfig):
     True balances whole prompt groups when ``use_zorro`` is on, and sample
     lengths otherwise. False keeps arrival order.
     """
-    pack: bool = True
-    """Pack rows on the Cortex training job when the ZoRRo patcher is off.
-
-    False creates the job with ``training_config.pack=false`` and no ZoRRo
-    block, so the server runs the unpacked ``run_pipeline`` that on-prem runs
-    and the ``verl_grpo`` request reaches it unchanged. The ZoRRo patcher
-    (``use_zorro`` without ``prefix_sharing``) always runs unpacked, and
-    ``prefix_sharing`` always runs packed, whatever this says. Sent as
-    ``ds_worker_config.pack``; on-prem ignores it.
-    """
     use_zorro: bool = True
     """Enable ZoRRO (prompt deduplication) on the training server.
 
@@ -594,8 +584,6 @@ def build_rl_config(cfg: SkyRLTrainConfig) -> ArcticRLClientConfig:
             logits_compute_from_fp32_inputs=bool(arl.logits_compute_from_fp32_inputs),
             logits_compute_in_fp32=bool(arl.logits_compute_in_fp32),
         )
-    if not arl.pack:
-        ds_worker_config["pack"] = False
 
     # -- Top-level training_config (LR schedule, model meta, etc.) ----------
     # Mirrors ``training_config`` arg in verl's _initialize_client.
