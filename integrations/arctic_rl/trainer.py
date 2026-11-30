@@ -201,29 +201,18 @@ class _ArcticDispatch:
         # post-processor divides logits by it). Recipe knob.
         self._temperature: float = float(getattr(cfg.generator.sampling_params, "temperature", 1.0) or 1.0)
 
-        # ZoRRO toggle — mirror SkyRL's `arl.use_zorro` onto the server-side
-        # `meta.zorro_train_enable` so the two stay in sync. Defaults to False.
-        # When True the server expects the model to have been built with the
-        # zorro-aware ds_worker_config (`response_len`, `max_token_len`,
-        # `rollout_n`, `use_unpad=True`) — `build_rl_config` in `config.py`
-        # already wires those when `arl.use_zorro=True`. Wire payloads stay
-        # ZoRRO-compatible regardless (response-only tensors are left-padded
-        # to seq_len in `forward_backward`); flipping this only changes the
-        # server-side compute path, not our outgoing payload shape.
-        #
-        # With `arl.prefix_sharing` the same prompt dedup runs as prefix sharing
-        # (`ds_worker_config.prefix_sharing`, see `build_rl_config`) instead:
-        # requests take the server's packed path with `meta.zorro_train_enable`
-        # off, which a prefix-sharing job requires; the server derives prompt
-        # groups from identical prompt rows.
-        use_zorro = bool(getattr(arl, "use_zorro", False)) if arl is not None else False
-        self._prefix_sharing: bool = use_zorro and bool(getattr(arl, "prefix_sharing", False))
-        self._zorro_train_enable: bool = use_zorro and not self._prefix_sharing
+        # `arl.use_zorro` runs prompt dedup as server prefix sharing
+        # (`ds_worker_config.prefix_sharing`, see `build_rl_config`), not the
+        # ZoRRo patcher: requests take the server's packed path with no
+        # `meta.zorro_train_enable`, which a prefix-sharing job requires; the
+        # server derives prompt groups from identical prompt rows.
+        self._prefix_sharing: bool = bool(getattr(arl, "use_zorro", False)) if arl is not None else False
         self._balance_batch: bool = bool(getattr(arl, "balance_batch", True)) if arl is not None else True
-        # The packed path has no tiled logits ("memory" is the ZoRRo patcher's). "compute" materializes the
-        # logits once and chunks the logprob math, which keeps a whole prompt group per call in memory.
-        wants_tiled = getattr(arl, "logits_optimization", None) == "memory"
-        self._logits_optimization: str = "compute" if self._prefix_sharing and wants_tiled else "none"
+        # "compute" materializes the logits once and chunks the logprob math, which keeps a whole prompt group
+        # per call in memory. `build_rl_config` refuses "memory".
+        self._logits_optimization: str = (
+            (getattr(arl, "logits_optimization", None) or "none") if self._prefix_sharing else "none"
+        )
         self._logits_peak_mem_gib: float = (
             float(getattr(arl, "logits_optimization_peak_mem_size_in_gib", 4)) if self._prefix_sharing else 4
         )
@@ -231,52 +220,25 @@ class _ArcticDispatch:
             getattr(arl, "logits_compute_in_fp32", False)
         )
 
-        # Per-GPU token budget for tiled compute. SkyRL has no direct
-        # equivalent of verl's `actor.ppo_max_token_len_per_gpu`; derive a
-        # ZoRRO-aware safe lower bound:
+        # Per-call token budget on the server. SkyRL has no direct equivalent
+        # of verl's `actor.ppo_max_token_len_per_gpu`; derive one:
         #
-        # * Non-ZoRRO (per-sequence packing): max_prompt + max_response —
-        #   the worst-case single-sequence length.
-        # * ZoRRO: max_prompt + n_samples * max_response — one deduplicated
-        #   prompt followed by n_samples concatenated responses. Required
-        #   because Arctic's `create_prompt_groups`
-        #   (`arctic_platform/rl/zorro_train/seqlen_balancing.py:462`)
-        #   packs an entire prompt-group into a single micro-batch and
-        #   asserts ``max_token_len >= max_prompt +
-        #   max_group_length_threshold * max_response``. With
-        #   ``max_group_length_threshold == n_samples`` (the default),
-        #   undersizing this budget produces ``ValueError: max_token_len=X
-        #   is smaller than Y`` on the first ``fwd_no_grad`` of step 1.
-        #
-        # With prefix sharing the same group budget is one model call's cap on the server, so each call holds a
-        # whole prompt group and runs its prompt once (``trainer.arctic_rl.max_tokens_per_mb`` overrides it).
+        # * Without prefix sharing: max_prompt + max_response — the
+        #   worst-case single-sequence length.
+        # * With prefix sharing: max_prompt + n_samples * max_response, so each
+        #   call holds a whole prompt group and runs its prompt once
+        #   (``trainer.arctic_rl.max_tokens_per_mb`` overrides it).
         n_samples = cfg.generator.n_samples_per_prompt
         max_prompt = cfg.trainer.max_prompt_length
         max_resp = cfg.generator.sampling_params.max_generate_length
-        if self._zorro_train_enable or self._prefix_sharing:
+        if self._prefix_sharing:
             self._max_token_len_per_gpu: int = int(max_prompt + n_samples * max_resp)
         else:
             self._max_token_len_per_gpu: int = int(max_prompt + max_resp)
 
-        # Fixed response_len baked into Qwen3ModelOncePatcher at engine build
-        # (arctic_rl/config.py:412 -> deepspeed_worker.py:328). Used by
-        # `_repack_to_verl_shape` to keep the patcher's prompt/response split
-        # aligned with the per-call attention mask.
-        self._patcher_response_len: int = int(max_resp)
-
-        if self._zorro_train_enable:
-            logger.warning(
-                "Arctic RL ZoRRO path enabled — make sure ds_worker_config "
-                "carries response_len / max_token_len / rollout_n / use_unpad. "
-                "Wire payload from this bridge is already ZoRRO-compatible "
-                "(response-only tensors left-padded to seq_len); only the "
-                "server-side compute path differs. Bridge derived "
-                f"max_token_len_per_gpu={self._max_token_len_per_gpu} "
-                f"(= {max_prompt} + {n_samples} * {max_resp})."
-            )
         if self._prefix_sharing:
             logger.info(
-                "Arctic RL ZoRRo runs as prefix sharing: max_token_len_per_gpu="
+                "Arctic RL use_zorro runs as prefix sharing: max_token_len_per_gpu="
                 f"{self._max_token_len_per_gpu} (= {max_prompt} + {n_samples} * {max_resp}), "
                 f"logits_optimization={self._logits_optimization}"
             )
@@ -333,13 +295,6 @@ class _ArcticDispatch:
 
         max_p = int(prompt_lens.max().item())
         max_r = int(response_lens.max().item())
-        # The ZoRRO patcher derives prompt_len = seq_len - patcher_response_len
-        # per forward; the server-side unpack uses meta["max_prompt_len"] = max_p.
-        # For the two to agree, the response region must be exactly
-        # patcher_response_len tokens wide. Padded positions get attention_mask=0
-        # so the model and loss treat them as masked.
-        if self._zorro_train_enable and max_r < self._patcher_response_len:
-            max_r = self._patcher_response_len
         new_S = max_p + max_r
 
         # Pre-allocate output tensors.
@@ -534,13 +489,6 @@ class _ArcticDispatch:
             "batch_num_tokens": int(batch_num_tokens),
             "global_batch_size": int(global_batch_size),
             "rollout_is_weights": None,
-            # ZoRRO is opt-in via SkyRL's `arl.use_zorro`; we mirror it onto
-            # the server's per-call meta so the dispatch and ds_worker_config
-            # stay aligned (the patcher path; False under prefix_sharing).
-            # `zorro_train_max_rollouts == n_samples_per_prompt` is the
-            # verl-recommended value. Rank assignment is ``balance_batch``.
-            "zorro_train_enable": self._zorro_train_enable,
-            "zorro_train_max_rollouts": n_samples,
             # Serialized loss config — see verl_grpo.VerlPolicyConfig.
             "actor_config": ac,
             "policy_loss_config": plc,
@@ -568,7 +516,7 @@ class _ArcticDispatch:
         stamp_client_balance(
             meta,
             balance_batch=False,
-            zorro_train_enable=self._zorro_train_enable,
+            zorro_train_enable=False,
             rollout_n=self.cfg.generator.n_samples_per_prompt,
         )
         payload = dict(
@@ -687,13 +635,13 @@ class _ArcticDispatch:
         stamp_client_balance(
             logprob_meta,
             balance_batch=False,
-            zorro_train_enable=self._zorro_train_enable,
+            zorro_train_enable=False,
             rollout_n=n_samples,
         )
         stamp_client_balance(
             meta,
             balance_batch=self._balance_batch,
-            zorro_train_enable=self._zorro_train_enable,
+            zorro_train_enable=False,
             rollout_n=n_samples,
             prompts=repacked["prompts"],
             input_ids=repacked["input_ids"],
@@ -701,15 +649,14 @@ class _ArcticDispatch:
         )
 
         # 1) Old log-probs via fwd_no_grad (matches verl's two-call pattern).
-        # This call always selects verl_grpo. Without the ZoRRo patcher
-        # (including prefix sharing) the forward is predict-next, so move π_old
-        # onto the token before it is sent. The patcher already returns that
-        # frame. Any other loss reads the forward as-is.
+        # This call always selects verl_grpo. The forward is predict-next, so
+        # move π_old onto the token before it is sent. Any other loss reads the
+        # forward as-is.
         loss_fn_name = "verl_grpo"
         _fwd_t0 = time.perf_counter()
         old_log_probs_resp = self._compute_old_log_probs(repacked, logprob_meta)
         logger.info("timing/forward_only: {:.4f}", time.perf_counter() - _fwd_t0)
-        if loss_fn_name == "verl_grpo" and not self._zorro_train_enable:
+        if loss_fn_name == "verl_grpo":
             old_log_probs_resp = self._align_predict_next_log_probs(old_log_probs_resp, repacked["input_ids"].shape[-1])
 
         # 2) Left-pad response-only tensors to full seq_len. The verl_grpo
