@@ -159,7 +159,7 @@ GPU layout:
 integrations/arctic_rl/
 ├── README.md
 ├── trainer.py         ArcticPPOTrainer — routes training to Arctic server actors
-├── generator.py       ArcticGenerator — routes generation to vLLM, scores via skyrl-gym
+├── generator.py       ArcticGenerator — SkyRLGymGenerator (batched) generating via the Arctic server; scoring is SkyRL's
 ├── config.py          ArcticRLTrainerConfig + build_rl_config
 ├── entrypoint.py      Dispatched from main_base via trainer.override_entrypoint
 ├── envs/

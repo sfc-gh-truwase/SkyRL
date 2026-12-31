@@ -12,7 +12,8 @@ The reward function is vendored at
 depend on a private Arctic-Platform recipe branch.
 
 Why a SkyRL-side env at all?  The Arctic RL server is reward-agnostic; reward
-scoring runs client-side via skyrl-gym (see ``ArcticGenerator.generate``).
+scoring runs client-side via skyrl-gym (see ``SkyRLGymGenerator.generate_batched``,
+which ``ArcticGenerator`` inherits).
 This keeps the protocol simple (server takes (sequences, rewards, loss_mask))
 and lets us reuse verl PR #6's reward function unmodified.
 

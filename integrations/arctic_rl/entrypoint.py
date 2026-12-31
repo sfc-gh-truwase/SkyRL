@@ -31,6 +31,9 @@ class ArcticRLExp(BasePPOExp):
         reconnect_config: Optional[ArcticRLClientConfig] = None,
         server_state: Optional[Any] = None,
     ):
+        # ArcticGenerator is SkyRLGymGenerator in batched mode; refuse an unbatched config before any Arctic job starts.
+        if not cfg.generator.batched:
+            raise ValueError("The Arctic RL integration generates one batch at a time; set generator.batched=true")
         n_samples = cfg.generator.n_samples_per_prompt
         mini_batch_size = cfg.trainer.policy_mini_batch_size * n_samples
         train_batch_size = cfg.trainer.train_batch_size * n_samples
@@ -61,7 +64,8 @@ class ArcticRLExp(BasePPOExp):
         return ArcticGenerator(
             arctic_client=self.arctic_client,
             tokenizer=tokenizer,
-            sampling_params=cfg.generator.sampling_params,
+            generator_cfg=cfg.generator,
+            skyrl_gym_cfg=cfg.environment.skyrl_gym,
         )
 
     def get_trainer(
