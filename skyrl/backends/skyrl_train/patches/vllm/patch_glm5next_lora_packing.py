@@ -169,6 +169,18 @@ _FORWARD_IMPL_ANCHOR = """                    torch.bmm(mqa_q_nope, W_UK_T, out=
 
             if fp8_attention and self.impl.supports_quant_query_input:"""
 
+# vLLM 0.34 holds the same block in ``_prepare_mqa_query``, 4 columns (one level) further left.
+_PREPARE_MQA_QUERY_INDENT_SHIFT = 4
+
+
+def _shift_indent(text: str, columns: int) -> str:
+    """Remove ``columns`` leading spaces from every non-blank line of ``text``."""
+    if not columns:
+        return text
+    prefix = " " * columns
+    return "\n".join(line[columns:] if line.startswith(prefix) else line for line in text.split("\n"))
+
+
 _FORWARD_IMPL_REPLACEMENT = """                    torch.bmm(mqa_q_nope, W_UK_T, out=mqa_ql_nope.transpose(0, 1))
 
             self._apply_lora_projection(mqa_q_nope, mqa_ql_nope, is_query=True)
@@ -244,19 +256,37 @@ def _patch_mla_kv_b_proj_lora() -> bool:
     # globals. The anchor must match exactly once -- a vLLM bump that moves it fails loudly
     # here rather than silently leaving decode unpatched.
     module = sys.modules[MLAAttention.__module__]
+    # vLLM 0.33 builds the absorbed query inside ``forward_impl``; 0.34 moved that block, unchanged but one
+    # indent level out, into ``_prepare_mqa_query``. Try each home with its own indent; exactly one must match.
     # Match against the source as it appears in the file (method body at its original
     # indent), then dedent the result so the `def` is compilable at module level.
-    raw_src = inspect.getsource(MLAAttention.forward_impl)
-    if raw_src.count(_FORWARD_IMPL_ANCHOR) != 1:
+    homes = (("forward_impl", 0), ("_prepare_mqa_query", _PREPARE_MQA_QUERY_INDENT_SHIFT))
+    matches = []
+    searched = {}
+    for method_name, shift in homes:
+        method = getattr(MLAAttention, method_name, None)
+        if method is None:
+            continue
+        raw_src = inspect.getsource(method)
+        anchor = _shift_indent(_FORWARD_IMPL_ANCHOR, shift)
+        searched[method_name] = raw_src.count(anchor)
+        if searched[method_name] == 1:
+            matches.append((method_name, raw_src, anchor, _shift_indent(_FORWARD_IMPL_REPLACEMENT, shift)))
+    if len(matches) != 1:
         raise RuntimeError(
             "GLM-5.3-Flash LoRA patch: expected exactly one absorbed-query-projection call "
-            f"site in MLAAttention.forward_impl, found {raw_src.count(_FORWARD_IMPL_ANCHOR)}. "
+            f"site in MLAAttention (forward_impl or _prepare_mqa_query), found {searched}. "
             "The pinned vLLM has moved; re-derive the patch against vllm#56327 commit ed6aaff3."
         )
-    patched_src = textwrap.dedent(raw_src.replace(_FORWARD_IMPL_ANCHOR, _FORWARD_IMPL_REPLACEMENT))
+    method_name, raw_src, anchor, replacement = matches[0]
+    patched_src = textwrap.dedent(raw_src.replace(anchor, replacement))
     namespace: dict = {}
-    exec(compile(patched_src, f"<skyrl-patch:{module.__name__}.forward_impl>", "exec"), module.__dict__, namespace)
-    MLAAttention.forward_impl = namespace["forward_impl"]
+    exec(
+        compile(patched_src, f"<skyrl-patch:{module.__name__}.{method_name}>", "exec"),
+        module.__dict__,
+        namespace,
+    )
+    setattr(MLAAttention, method_name, namespace[method_name])
 
     MLAAttention._skyrl_kv_b_proj_lora_patched = True
     return True
